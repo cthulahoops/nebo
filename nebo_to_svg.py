@@ -46,8 +46,12 @@ def plausible_stroke(b: bytes, off: int, page_w: float, page_h: float, delta_uni
     """
     if off + 18 > len(b):
         return None
-    # Strong signature observed across modern Kobo BINK files.
+    # Strong signature observed across modern Kobo BINK files. The uint16 at
+    # off+8 acts as a record-shape discriminator: nonzero for compressed
+    # int16-delta strokes, zero for absolute-float strokes.
     if not (b[off + 11] == 0x0C and b[off + 12] == 0 and b[off + 13] == 0):
+        return None
+    if struct.unpack_from("<H", b, off + 8)[0] == 0:
         return None
     try:
         x, y = struct.unpack_from("<ff", b, off)
@@ -81,7 +85,8 @@ def plausible_stroke(b: bytes, off: int, page_w: float, page_h: float, delta_uni
     # Ignore effectively invisible junk.
     if len(pts) < 2:
         return None
-    return {"offset": off, "end": end, "points": pts, "encoding": "delta-int16"}
+    width_hint = struct.unpack_from("<H", b, off + 8)[0] / 4096.0
+    return {"offset": off, "end": end, "points": pts, "encoding": "delta-int16", "width_hint": width_hint}
 
 
 def plausible_absolute_float_stroke(b: bytes, off: int, page_w: float, page_h: float):
@@ -94,6 +99,8 @@ def plausible_absolute_float_stroke(b: bytes, off: int, page_w: float, page_h: f
     if off + 18 > len(b):
         return None
     if not (b[off + 11] == 0x0C and b[off + 12] == 0 and b[off + 13] == 0):
+        return None
+    if struct.unpack_from("<H", b, off + 8)[0] != 0:
         return None
     n = struct.unpack_from("<H", b, off + 14)[0]
     if not (2 <= n <= 3000):
@@ -117,7 +124,7 @@ def plausible_absolute_float_stroke(b: bytes, off: int, page_w: float, page_h: f
     ys = [p[1] for p in pts]
     if max(xs) - min(xs) < 0.1 and max(ys) - min(ys) < 0.1:
         return None
-    return {"offset": off, "end": end, "points": pts, "encoding": "absolute-float"}
+    return {"offset": off, "end": end, "points": pts, "encoding": "absolute-float", "width_hint": None}
 
 
 def extract_modern_strokes(b: bytes, page_w: float, page_h: float, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM) -> list[dict]:
@@ -144,27 +151,31 @@ def path_d(points: list[tuple[float, float]]) -> str:
     return " ".join(parts)
 
 
-def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, debug: bool = False) -> str:
+def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, debug: bool = False, use_width_hint: bool = False, base_width: float = 0.35) -> str:
     paths = []
     palette = ["#000000", "#d62728", "#2ca02c", "#1f77b4", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#17becf"]
     for i, s in enumerate(strokes):
         d = path_d(s["points"])
         if not d:
             continue
+        width = base_width
+        if use_width_hint and s.get("width_hint"):
+            width = base_width * float(s["width_hint"])
+        width_attr = f' stroke-width="{width:.3f}"'
         if debug:
             color = palette[i % len(palette)]
             pts = s["points"]
-            paths.append(f'  <path d="{html.escape(d)}" stroke="{color}" />')
+            paths.append(f'  <path d="{html.escape(d)}" stroke="{color}"{width_attr} />')
             paths.append(f'  <circle cx="{pts[0][0]:.3f}" cy="{pts[0][1]:.3f}" r="0.55" fill="#00aa00" stroke="none"><title>stroke {i} start offset {s.get("offset")}</title></circle>')
             paths.append(f'  <circle cx="{pts[-1][0]:.3f}" cy="{pts[-1][1]:.3f}" r="0.55" fill="#cc0000" stroke="none"><title>stroke {i} end</title></circle>')
             paths.append(f'  <text x="{pts[0][0] + 1:.3f}" y="{pts[0][1] - 1:.3f}" font-size="2.5" fill="{color}" stroke="none">{i}</text>')
         else:
-            paths.append(f'  <path d="{html.escape(d)}" />')
+            paths.append(f'  <path d="{html.escape(d)}"{width_attr} />')
     return f'''<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="{page_w:.3f}mm" height="{page_h:.3f}mm" viewBox="0 0 {page_w:.3f} {page_h:.3f}">
   <title>{html.escape(title)}</title>
   <rect x="0" y="0" width="{page_w:.3f}" height="{page_h:.3f}" fill="white"/>
-  <g fill="none" stroke="black" stroke-width="0.35" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="black" stroke-width="{base_width:.3f}" stroke-linecap="round" stroke-linejoin="round">
 {chr(10).join(paths)}
   </g>
 </svg>
@@ -187,7 +198,7 @@ def notebook_page_order(z: zipfile.ZipFile) -> list[str]:
     return ids
 
 
-def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM, debug: bool = False) -> dict:
+def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM, debug: bool = False, use_width_hint: bool = False, base_width: float = 0.35) -> dict:
     result = {"file": str(path), "pages": []}
     note_dir = out_dir / path.stem
     note_dir.mkdir(parents=True, exist_ok=True)
@@ -203,7 +214,7 @@ def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_
                 continue
             b = z.read(ink_name)
             strokes = extract_modern_strokes(b, page_w, page_h, delta_units_per_mm)
-            svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page_id}", debug=debug)
+            svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page_id}", debug=debug, use_width_hint=use_width_hint, base_width=base_width)
             svg_name = f"page-{idx:03d}-{page_id}.svg"
             (note_dir / svg_name).write_text(svg, encoding="utf-8")
             page_info = {
@@ -215,6 +226,8 @@ def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_
                 "delta_units_per_mm": delta_units_per_mm,
                 "encodings": {enc: sum(1 for s in strokes if s.get("encoding") == enc)
                               for enc in sorted({s.get("encoding", "unknown") for s in strokes})},
+                "use_width_hint": use_width_hint,
+                "base_width": base_width,
             }
             result["pages"].append(page_info)
 
@@ -229,6 +242,9 @@ def main() -> int:
     ap.add_argument("--delta-units-per-mm", type=float, default=DEFAULT_DELTA_UNITS_PER_MM,
                     help="BINK delta units per mm; current Kobo files appear to use 500")
     ap.add_argument("--debug", action="store_true", help="color strokes and mark start/end points")
+    ap.add_argument("--use-width-hint", action="store_true",
+                    help="scale path stroke-width by the inferred off+8 Q12 width/pressure hint")
+    ap.add_argument("--base-width", type=float, default=0.35, help="base SVG stroke width in mm")
     args = ap.parse_args()
 
     inputs = []
@@ -244,7 +260,7 @@ def main() -> int:
     summary = []
     for p in inputs:
         try:
-            r = extract_nebo(p, out_dir, args.delta_units_per_mm, args.debug)
+            r = extract_nebo(p, out_dir, args.delta_units_per_mm, args.debug, args.use_width_hint, args.base_width)
             summary.append(r)
             pages = len(r["pages"])
             strokes = sum(pg["strokes"] for pg in r["pages"])
