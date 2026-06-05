@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import os
 import struct
 
 
@@ -12,20 +13,26 @@ class BinaryStruct:
 
 @dataclass(frozen=True, slots=True)
 class Bink:
-    header: "BinkHeader"
     channel: tuple["Channel", ...]
     layouts: tuple["LayoutEntry", ...]
     strokes: tuple["Stroke", ...]
-    footer: "BinkFooter"
+    records: tuple["FooterRecord", ...]
+    ranges: tuple["FooterRange", ...]
+    unknowns: tuple[int, ...]
 
     @classmethod
     def read(cls, stream):
-        header = BinkHeader.read(stream)
+        (magic,) = stream.unpack(struct.Struct("<4s"))
+        if magic != b"BINK":
+            raise ValueError(magic)
 
-        if header.magic != b"BINK":
-            raise ValueError(header.magic)
+        (
+            unknown_0,
+            channel_count,
+            unknown_1,
+        ) = stream.unpack(struct.Struct("<10sII"))
 
-        channels = stream.read_many(Channel, header.channel_count)
+        channels = stream.read_many(Channel, channel_count)
         layouts = stream.read_many(LayoutEntry)
 
         (
@@ -36,19 +43,35 @@ class Bink:
         ) = stream.unpack(struct.Struct("<IIIB"))
 
         strokes = stream.read_many(Stroke)
-        footer = BinkFooter.read(stream)
 
-        return cls(header, channels, layouts, strokes, footer)
+        (unknown_2,) = stream.unpack(struct.Struct("<I"))
 
+        records = stream.read_many(FooterRecord)
 
-@dataclass(frozen=True, slots=True)
-class BinkHeader(BinaryStruct):
-    STRUCT = struct.Struct("<4s10sII")
+        (prefix, unknown_3, unknown_4) = stream.unpack(struct.Struct("<BII"))
+        ranges = stream.read_many(FooterRange)
 
-    magic: bytes
-    unknown_0: int
-    channel_count: int
-    unknown_1: int
+        separator = None
+        if ranges and stream.peek(1) == b"\x00":
+            (separator,) = stream.unpack(struct.Struct("<B"))
+
+        end_marker = bytes(stream.read(15))
+        if end_marker != b"\xfe\x00\x00\x08" + (b"\x00" * 11):
+            raise ValueError(end_marker.hex(" "))
+
+        if stream.tell() != len(stream.data):
+            raise ValueError(
+                f"unparsed bytes after BINK footer: {len(stream.data) - stream.tell()}"
+            )
+
+        return cls(
+            channels,
+            layouts,
+            strokes,
+            records,
+            ranges,
+            [unknown_0, unknown_1, unknown_2, unknown_3, unknown_4],
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,35 +134,6 @@ class FooterRecord:
         (tag, record_id) = stream.unpack(struct.Struct("<II"))
         terminator = bytes(stream.read(3))
         return cls(prefix, name, ranges, value, tag, record_id, terminator)
-
-    def value_text(self) -> str | None:
-        if not self.value:
-            return None
-        try:
-            return self.value.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-
-
-@dataclass(frozen=True, slots=True)
-class PenMapping:
-    pen_id: str
-    ranges: tuple[tuple[int, int], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class BinkFooter:
-    unknown_0: int
-    records: tuple[FooterRecord, ...]
-    trailer: bytes
-
-    @classmethod
-    def read(cls, stream):
-        (unknown_0,) = stream.unpack(struct.Struct("<I"))
-
-        records = stream.read_many(FooterRecord)
-        trailer = bytes(stream.read(len(stream.data) - stream.tell()))
-        return cls(unknown_0, tuple(records), trailer)
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,9 +237,19 @@ class Stroke:
         )
 
 
+def parse_bink(path: str | os.PathLike[str]) -> Bink:
+    """Read and parse a Kobo/Nebo ``ink.bink`` file."""
+    with open(path, "rb") as f:
+        return parse_bink_bytes(f.read())
+
+
+def parse_bink_bytes(data: bytes | bytearray | memoryview) -> Bink:
+    """Parse BINK data already loaded in memory."""
+    return Bink.read(Stream(data))
+
+
 class Stream:
     def __init__(self, data: bytes):
-        print("Length: ", len(data))
         self.data = memoryview(data)
         self.pos = 0
 
@@ -254,14 +258,17 @@ class Stream:
         self.pos += n
         return self.data[start : self.pos]
 
-    def read_bytes(self):
-        (length,) = stream.unpack(struct.Struct("<I"))
-        return bytes(stream.read(length))
+    def peek(self, n: int) -> bytes:
+        return bytes(self.data[self.pos : self.pos + n])
 
-    def read_many(stream, parser, count=None):
-        if not count:
-            (count,) = stream.unpack(struct.Struct("<I"))
-        return tuple(parser.read(stream) for _ in range(count))
+    def read_bytes(self):
+        (length,) = self.unpack(struct.Struct("<I"))
+        return bytes(self.read(length))
+
+    def read_many(self, parser, count=None):
+        if count is None:
+            (count,) = self.unpack(struct.Struct("<I"))
+        return tuple(parser.read(self) for _ in range(count))
 
     def unpack(self, s: struct.Struct):
         result = s.unpack_from(self.data, self.pos)
@@ -276,10 +283,5 @@ class Stream:
 
 
 if __name__ == "__main__":
-    f = open("neboformat_zip/pages/opwblvme/ink.bink", "rb")
-
-    stream = Stream(f.read())
-
-    bink = Bink.read(stream)
-    print(bink.footer.trailer)
-    print("Final offset:", stream.tell())
+    bink = parse_bink("neboformat_zip/pages/opwblvme/ink.bink")
+    print(f"Parsed {len(bink.strokes)} strokes")
