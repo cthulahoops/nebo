@@ -13,8 +13,7 @@ class BinaryStruct:
 
 @dataclass(frozen=True, slots=True)
 class Bink:
-    channel: tuple["Channel", ...]
-    layouts: tuple["LayoutEntry", ...]
+    channel_blocks: tuple["ChannelBlock", ...]
     strokes: tuple["Stroke", ...]
     records: tuple["FooterRecord", ...]
     ranges: tuple["FooterRange", ...]
@@ -26,37 +25,12 @@ class Bink:
         if magic != b"BINK":
             raise ValueError(magic)
 
-        (
-            unknown_0,
-            channel_count,
-            unknown_1,
-        ) = stream.unpack(struct.Struct("<10sII"))
-
         # The last uint32 in the 10-byte preamble is the number of channel /
         # layout schema blocks. Most files have one block (X/Y/F/T). Some have
         # an additional reduced block (for example X/Y only) before strokes.
-        schema_count = struct.unpack_from("<I", unknown_0, 6)[0]
+        unknown_0, channel_block_count = stream.unpack(struct.Struct("<6sI"))
 
-        channels = stream.read_many(Channel, channel_count)
-        layouts = stream.read_many(LayoutEntry)
-
-        (
-            unknown_scale_x,
-            unknown_scale_y,
-            unknown_count_or_dim,
-            separator_or_flags,
-        ) = stream.unpack(struct.Struct("<IIIB"))
-
-        for _ in range(schema_count - 1):
-            extra_channel_count, extra_unknown_1 = stream.unpack(struct.Struct("<II"))
-            channels += stream.read_many(Channel, extra_channel_count)
-            layouts += stream.read_many(LayoutEntry)
-            (
-                unknown_scale_x,
-                unknown_scale_y,
-                unknown_count_or_dim,
-                separator_or_flags,
-            ) = stream.unpack(struct.Struct("<IIIB"))
+        channel_blocks = stream.read_many(ChannelBlock, channel_block_count)
 
         (stroke_count,) = stream.unpack(struct.Struct("<I"))
         strokes = tuple(Stroke.read(stream) for _ in range(stroke_count))
@@ -82,12 +56,44 @@ class Bink:
             )
 
         return cls(
-            channels,
-            layouts,
+            channel_blocks,
             strokes,
             records,
             ranges,
-            [unknown_0, unknown_1, unknown_2, unknown_3, unknown_4],
+            [unknown_0, unknown_2, unknown_3, unknown_4],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelBlock:
+    channels: tuple["Channel", ...]
+    layouts: tuple["LayoutEntry", ...]
+    unknown_0: int
+    unknown_scale_x: int
+    unknown_scale_y: int
+    unknown_count_or_dim: int
+    separator_or_flags: int
+
+    @classmethod
+    def read(cls, stream):
+        channel_count, unknown_0 = stream.unpack(struct.Struct("<II"))
+        channels = stream.read_many(Channel, channel_count)
+        layouts = stream.read_many(LayoutEntry)
+        (
+            unknown_scale_x,
+            unknown_scale_y,
+            unknown_count_or_dim,
+            separator_or_flags,
+        ) = stream.unpack(struct.Struct("<IIIB"))
+
+        return cls(
+            channels,
+            layouts,
+            unknown_0,
+            unknown_scale_x,
+            unknown_scale_y,
+            unknown_count_or_dim,
+            separator_or_flags,
         )
 
 

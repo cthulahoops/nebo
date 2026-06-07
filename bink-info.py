@@ -8,7 +8,13 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
-from nebo.bink import AbsoluteFloatStroke, Bink, CompressedInt16DeltaStroke, parse_bink, parse_bink_bytes
+from nebo.bink import (
+    AbsoluteFloatStroke,
+    Bink,
+    CompressedInt16DeltaStroke,
+    parse_bink,
+    parse_bink_bytes,
+)
 
 DELTA_UNITS_PER_MM = 500.0
 
@@ -96,6 +102,8 @@ def range_text(ranges: Iterable[Any]) -> str:
 
 
 def build_summary(path: Path | str, bink: Bink, size_bytes: int | None = None) -> dict[str, Any]:
+    channel_count = sum(len(block.channels) for block in bink.channel_blocks)
+    layout_count = sum(len(block.layouts) for block in bink.channel_blocks)
     all_points = [pt for stroke in bink.strokes for pt in points_for_stroke(stroke)]
     timestamps = [
         ts for ts in (stroke_timestamp(s) for s in bink.strokes) if ts is not None
@@ -110,8 +118,9 @@ def build_summary(path: Path | str, bink: Bink, size_bytes: int | None = None) -
     return {
         "file": str(path),
         "size_bytes": size_bytes if size_bytes is not None else Path(path).stat().st_size,
-        "channels": len(bink.channel),
-        "layouts": len(bink.layouts),
+        "channel_blocks": len(bink.channel_blocks),
+        "channels": channel_count,
+        "layouts": layout_count,
         "strokes": len(bink.strokes),
         "points": sum(stroke_point_count(s) for s in bink.strokes),
         "encoding_counts": encoding_counts,
@@ -141,14 +150,20 @@ def print_text(path: Path | str, bink: Bink, show_strokes: bool, show_footer: bo
 
     print(f"File: {summary['file']}")
     print(f"Size: {summary['size_bytes']} bytes")
+    print(f"Channel blocks: {summary['channel_blocks']}")
     print(f"Channels: {summary['channels']}")
-    for i, ch in enumerate(bink.channel):
-        unit = f" {ch.unit}" if ch.unit else ""
+    for block_i, block in enumerate(bink.channel_blocks):
         print(
-            f"  {i}: {channel_name(ch.name)} "
-            f"type={ch.value_type} descriptor={ch.descriptor} unit={unit.strip() or '-'} "
-            f"unknowns=({ch.unknown_0}, {ch.unknown_1})"
+            f"  Block {block_i}: channels={len(block.channels)} "
+            f"layouts={len(block.layouts)} unknown={block.unknown_0}"
         )
+        for i, ch in enumerate(block.channels):
+            unit = f" {ch.unit}" if ch.unit else ""
+            print(
+                f"    {i}: {channel_name(ch.name)} "
+                f"type={ch.value_type} descriptor={ch.descriptor} unit={unit.strip() or '-'} "
+                f"unknowns=({ch.unknown_0}, {ch.unknown_1})"
+            )
 
     print(f"Layout entries: {summary['layouts']}")
     print(f"Strokes: {summary['strokes']}")
