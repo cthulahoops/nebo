@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Print a human-readable summary of a Kobo/Nebo ink.bink file."""
+"""Print a human-readable summary of Kobo/Nebo ink.bink data."""
 
 import argparse
 import json
+import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
-from nebo.bink import AbsoluteFloatStroke, Bink, CompressedInt16DeltaStroke, parse_bink
+from nebo.bink import AbsoluteFloatStroke, Bink, CompressedInt16DeltaStroke, parse_bink, parse_bink_bytes
 
 DELTA_UNITS_PER_MM = 500.0
 
@@ -94,7 +95,7 @@ def range_text(ranges: Iterable[Any]) -> str:
     return ", ".join(parts) or "-"
 
 
-def build_summary(path: Path, bink: Bink) -> dict[str, Any]:
+def build_summary(path: Path | str, bink: Bink, size_bytes: int | None = None) -> dict[str, Any]:
     all_points = [pt for stroke in bink.strokes for pt in points_for_stroke(stroke)]
     timestamps = [
         ts for ts in (stroke_timestamp(s) for s in bink.strokes) if ts is not None
@@ -108,7 +109,7 @@ def build_summary(path: Path, bink: Bink) -> dict[str, Any]:
 
     return {
         "file": str(path),
-        "size_bytes": path.stat().st_size,
+        "size_bytes": size_bytes if size_bytes is not None else Path(path).stat().st_size,
         "channels": len(bink.channel),
         "layouts": len(bink.layouts),
         "strokes": len(bink.strokes),
@@ -135,8 +136,8 @@ def jsonable(value: Any) -> Any:
     return value
 
 
-def print_text(path: Path, bink: Bink, show_strokes: bool, show_footer: bool) -> None:
-    summary = build_summary(path, bink)
+def print_text(path: Path | str, bink: Bink, show_strokes: bool, show_footer: bool, size_bytes: int | None = None) -> None:
+    summary = build_summary(path, bink, size_bytes)
 
     print(f"File: {summary['file']}")
     print(f"Size: {summary['size_bytes']} bytes")
@@ -196,9 +197,55 @@ def print_text(path: Path, bink: Bink, show_strokes: bool, show_footer: bool) ->
             )
 
 
+def notebook_page_order(z: zipfile.ZipFile) -> list[str]:
+    try:
+        rel = json.loads(z.read("rel.json"))
+        pages = rel.get("pages", {})
+        if isinstance(pages, dict):
+            return list(pages.keys())
+    except Exception:
+        pass
+
+    ids: list[str] = []
+    for name in z.namelist():
+        parts = name.split("/")
+        if len(parts) == 3 and parts[0] == "pages" and parts[2] == "ink.bink":
+            ids.append(parts[1])
+    return ids
+
+
+def parse_nebo_pages(path: Path) -> list[tuple[str, int, Bink]]:
+    pages: list[tuple[str, int, Bink]] = []
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        for idx, page_id in enumerate(notebook_page_order(z), start=1):
+            ink_name = f"pages/{page_id}/ink.bink"
+            if ink_name not in names:
+                continue
+            data = z.read(ink_name)
+            display_name = f"{path}!{ink_name}"
+            try:
+                pages.append((display_name, len(data), parse_bink_bytes(data)))
+            except Exception as exc:
+                raise ValueError(f"failed to parse page {idx} {page_id}: {exc}") from exc
+    return pages
+
+
+def is_nebo_file(path: Path) -> bool:
+    if path.suffix.lower() == ".nebo":
+        return True
+    if not zipfile.is_zipfile(path):
+        return False
+    with zipfile.ZipFile(path) as z:
+        return any(
+            name.startswith("pages/") and name.endswith("/ink.bink")
+            for name in z.namelist()
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("filename", type=Path, help="path to an ink.bink file")
+    parser.add_argument("filename", type=Path, help="path to an ink.bink or .nebo file")
     parser.add_argument(
         "--strokes",
         action="store_true",
@@ -211,6 +258,29 @@ def main() -> int:
         "--json", action="store_true", help="emit machine-readable JSON summary"
     )
     args = parser.parse_args()
+
+    if is_nebo_file(args.filename):
+        try:
+            pages = parse_nebo_pages(args.filename)
+        except Exception as exc:
+            parser.exit(2, f"error: failed to parse {args.filename}: {exc}\n")
+
+        if args.json:
+            payload = {
+                "file": str(args.filename),
+                "pages": [
+                    build_summary(display_name, bink, size_bytes)
+                    for display_name, size_bytes, bink in pages
+                ],
+            }
+            print(json.dumps(jsonable(payload), indent=2))
+        else:
+            print(f"Notebook: {args.filename}")
+            print(f"Pages with ink.bink: {len(pages)}")
+            for idx, (display_name, size_bytes, bink) in enumerate(pages, start=1):
+                print(f"\n=== Page {idx}: {display_name} ===")
+                print_text(display_name, bink, args.strokes, args.footer, size_bytes)
+        return 0
 
     try:
         bink = parse_bink(args.filename)
