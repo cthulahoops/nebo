@@ -11,10 +11,11 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import math
-import struct
 import zipfile
 from pathlib import Path
+from typing import Any
+
+from nebo.bink import AbsoluteFloatStroke, CompressedInt16DeltaStroke, PaddingStroke, parse_bink_bytes
 
 MM_PER_INCH = 25.4
 # Observed Kobo BINK deltas are in 1/500 mm units on current notebooks.
@@ -33,113 +34,51 @@ def page_size_mm(doc_meta: dict) -> tuple[float, float]:
     return w_px / dpi_x * MM_PER_INCH, h_px / dpi_y * MM_PER_INCH
 
 
-def plausible_stroke(b: bytes, off: int, page_w: float, page_h: float, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM):
-    """Parse one compressed stroke candidate at byte offset off.
+def points_for_stroke(stroke: Any, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM) -> list[tuple[float, float]]:
+    if isinstance(stroke, CompressedInt16DeltaStroke):
+        x = stroke.header.x0
+        y = stroke.header.y0
+        points = []
+        for dx, dy in zip(stroke.dx, stroke.dy):
+            x += dx / delta_units_per_mm
+            y += dy / delta_units_per_mm
+            points.append((x, y))
+        return points
 
-    Layout observed:
-      float32 x0, float32 y0, 4 unknown bytes ending 0x0c,
-      two zero bytes, uint16 point_count,
-      int16 dx[point_count], int16 dy[point_count]
+    if isinstance(stroke, AbsoluteFloatStroke):
+        return list(zip(stroke.x, stroke.y))
 
-    Points are cumulative from x0/y0. Deltas are currently observed as
-    1/500 mm units on Kobo/Nebo 4.38 BINK files.
-    """
-    if off + 18 > len(b):
-        return None
-    # Strong signature observed across modern Kobo BINK files. The uint16 at
-    # off+8 acts as a record-shape discriminator: nonzero for compressed
-    # int16-delta strokes, zero for absolute-float strokes.
-    if not (b[off + 11] == 0x0C and b[off + 12] == 0 and b[off + 13] == 0):
-        return None
-    if struct.unpack_from("<H", b, off + 8)[0] == 0:
-        return None
-    try:
-        x, y = struct.unpack_from("<ff", b, off)
-    except struct.error:
-        return None
-    if not (0 < x < page_w + 10 and 0 < y < page_h + 10):
-        return None
-    n = struct.unpack_from("<H", b, off + 14)[0]
-    if not (2 <= n <= 3000):
-        return None
-    data_off = off + 18
-    end = data_off + 4 * n
-    if end > len(b):
-        return None
-
-    dx = struct.unpack_from("<" + "h" * n, b, data_off)
-    dy = struct.unpack_from("<" + "h" * n, b, data_off + 2 * n)
-
-    pts = []
-    cx, cy = x, y
-    for ddx, ddy in zip(dx, dy):
-        # Reject false positives inside other arrays.
-        if abs(ddx) > 3000 or abs(ddy) > 3000:
-            return None
-        cx += ddx / delta_units_per_mm
-        cy += ddy / delta_units_per_mm
-        if not (-10 <= cx <= page_w + 10 and -10 <= cy <= page_h + 10):
-            return None
-        pts.append((cx, cy))
-
-    # Ignore effectively invisible junk.
-    if len(pts) < 2:
-        return None
-    width_hint = struct.unpack_from("<H", b, off + 8)[0] / 4096.0
-    return {"offset": off, "end": end, "points": pts, "encoding": "delta-int16", "width_hint": width_hint}
+    raise TypeError(f"unknown stroke type: {type(stroke).__name__}")
 
 
-def plausible_absolute_float_stroke(b: bytes, off: int, page_w: float, page_h: float):
-    """Parse an alternate record storing absolute float32 x/y pairs.
+def stroke_to_svg_data(stroke: Any, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM) -> dict:
+    if isinstance(stroke, CompressedInt16DeltaStroke):
+        return {
+            "points": points_for_stroke(stroke, delta_units_per_mm),
+            "encoding": "delta-int16",
+            "width_hint": stroke.header.hint / 4096.0,
+        }
 
-    Seen in the controlled test note for one rectangle. It shares the same
-    0x49 0x0c ... point-count signature, but the first two float32 fields are
-    not the stroke origin; x/y pairs begin after the 18-byte header.
-    """
-    if off + 18 > len(b):
-        return None
-    if not (b[off + 11] == 0x0C and b[off + 12] == 0 and b[off + 13] == 0):
-        return None
-    if struct.unpack_from("<H", b, off + 8)[0] != 0:
-        return None
-    n = struct.unpack_from("<H", b, off + 14)[0]
-    if not (2 <= n <= 3000):
-        return None
-    data_off = off + 18
-    end = data_off + 8 * n
-    if end > len(b):
-        return None
+    if isinstance(stroke, AbsoluteFloatStroke):
+        return {
+            "points": points_for_stroke(stroke, delta_units_per_mm),
+            "encoding": "absolute-float",
+            "width_hint": None,
+        }
 
-    pts = []
-    for i in range(n):
-        try:
-            x, y = struct.unpack_from("<ff", b, data_off + 8 * i)
-        except struct.error:
-            return None
-        if not (0 < x < page_w + 10 and 0 < y < page_h + 10):
-            return None
-        pts.append((x, y))
+    if isinstance(stroke, PaddingStroke):
+        return {"points": [], "encoding": "padding", "width_hint": None}
 
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    if max(xs) - min(xs) < 0.1 and max(ys) - min(ys) < 0.1:
-        return None
-    return {"offset": off, "end": end, "points": pts, "encoding": "absolute-float", "width_hint": None}
+    raise TypeError(f"unknown stroke type: {type(stroke).__name__}")
 
 
-def extract_modern_strokes(b: bytes, page_w: float, page_h: float, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM) -> list[dict]:
-    strokes = []
-    off = 0
-    while off < len(b) - 32:
-        s = plausible_stroke(b, off, page_w, page_h, delta_units_per_mm)
-        if s is None:
-            s = plausible_absolute_float_stroke(b, off, page_w, page_h)
-        if s is None:
-            off += 1
-            continue
-        strokes.append(s)
-        off = s["end"]  # avoid false positives inside point arrays
-    return strokes
+def extract_modern_strokes(b: bytes, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM) -> list[dict]:
+    bink = parse_bink_bytes(b)
+    return [
+        stroke_to_svg_data(stroke, delta_units_per_mm)
+        for stroke in bink.strokes
+        if not isinstance(stroke, PaddingStroke)
+    ]
 
 
 def path_d(points: list[tuple[float, float]]) -> str:
@@ -166,7 +105,7 @@ def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, 
             color = palette[i % len(palette)]
             pts = s["points"]
             paths.append(f'  <path d="{html.escape(d)}" stroke="{color}"{width_attr} />')
-            paths.append(f'  <circle cx="{pts[0][0]:.3f}" cy="{pts[0][1]:.3f}" r="0.55" fill="#00aa00" stroke="none"><title>stroke {i} start offset {s.get("offset")}</title></circle>')
+            paths.append(f'  <circle cx="{pts[0][0]:.3f}" cy="{pts[0][1]:.3f}" r="0.55" fill="#00aa00" stroke="none"><title>stroke {i} start {s.get("encoding")}</title></circle>')
             paths.append(f'  <circle cx="{pts[-1][0]:.3f}" cy="{pts[-1][1]:.3f}" r="0.55" fill="#cc0000" stroke="none"><title>stroke {i} end</title></circle>')
             paths.append(f'  <text x="{pts[0][0] + 1:.3f}" y="{pts[0][1] - 1:.3f}" font-size="2.5" fill="{color}" stroke="none">{i}</text>')
         else:
@@ -213,7 +152,7 @@ def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_
             if ink_name not in z.namelist():
                 continue
             b = z.read(ink_name)
-            strokes = extract_modern_strokes(b, page_w, page_h, delta_units_per_mm)
+            strokes = extract_modern_strokes(b, delta_units_per_mm)
             svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page_id}", debug=debug, use_width_hint=use_width_hint, base_width=base_width)
             svg_name = f"page-{idx:03d}-{page_id}.svg"
             (note_dir / svg_name).write_text(svg, encoding="utf-8")

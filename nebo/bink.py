@@ -32,6 +32,11 @@ class Bink:
             unknown_1,
         ) = stream.unpack(struct.Struct("<10sII"))
 
+        # The last uint32 in the 10-byte preamble is the number of channel /
+        # layout schema blocks. Most files have one block (X/Y/F/T). Some have
+        # an additional reduced block (for example X/Y only) before strokes.
+        schema_count = struct.unpack_from("<I", unknown_0, 6)[0]
+
         channels = stream.read_many(Channel, channel_count)
         layouts = stream.read_many(LayoutEntry)
 
@@ -42,7 +47,19 @@ class Bink:
             separator_or_flags,
         ) = stream.unpack(struct.Struct("<IIIB"))
 
-        strokes = stream.read_many(Stroke)
+        for _ in range(schema_count - 1):
+            extra_channel_count, extra_unknown_1 = stream.unpack(struct.Struct("<II"))
+            channels += stream.read_many(Channel, extra_channel_count)
+            layouts += stream.read_many(LayoutEntry)
+            (
+                unknown_scale_x,
+                unknown_scale_y,
+                unknown_count_or_dim,
+                separator_or_flags,
+            ) = stream.unpack(struct.Struct("<IIIB"))
+
+        (stroke_count,) = stream.unpack(struct.Struct("<I"))
+        strokes = tuple(Stroke.read(stream) for _ in range(stroke_count))
 
         (unknown_2,) = stream.unpack(struct.Struct("<I"))
 
@@ -199,6 +216,17 @@ class CompressedInt16DeltaStroke:
 
 
 @dataclass(frozen=True, slots=True)
+class PaddingStroke:
+    marker: int = 0xFFFFFFFF
+
+    @classmethod
+    def read(cls, stream):
+        (marker,) = stream.unpack(struct.Struct("<I"))
+        assert marker == 0xFFFFFFFF, hex(marker)
+        return cls(marker)
+
+
+@dataclass(frozen=True, slots=True)
 class AbsoluteFloatStroke:
     header: AbsoluteFloatHeader
     x: tuple[float, ...]
@@ -225,6 +253,9 @@ class Stroke:
     @classmethod
     def read(cls, stream):
         marker = struct.unpack_from("<I", stream.data, stream.tell())[0]
+        if marker == 0xFFFFFFFF:
+            return PaddingStroke.read(stream)
+
         if marker == 0x80000000:
             return CompressedInt16DeltaStroke.read(stream)
 
