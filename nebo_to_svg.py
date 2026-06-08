@@ -11,11 +11,11 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import zipfile
 from pathlib import Path
 from typing import Any
 
-from nebo.bink import AbsoluteFloatStroke, CompressedInt16DeltaStroke, PaddingStroke, parse_bink_bytes
+from nebo import NeboDocument
+from nebo.bink import AbsoluteFloatStroke, CompressedInt16DeltaStroke, PaddingStroke
 
 MM_PER_INCH = 25.4
 # Observed Kobo BINK deltas are in 1/500 mm units on current notebooks.
@@ -72,15 +72,6 @@ def stroke_to_svg_data(stroke: Any, delta_units_per_mm: float = DEFAULT_DELTA_UN
     raise TypeError(f"unknown stroke type: {type(stroke).__name__}")
 
 
-def extract_modern_strokes(b: bytes, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM) -> list[dict]:
-    bink = parse_bink_bytes(b)
-    return [
-        stroke_to_svg_data(stroke, delta_units_per_mm)
-        for stroke in bink.strokes
-        if not isinstance(stroke, PaddingStroke)
-    ]
-
-
 def path_d(points: list[tuple[float, float]]) -> str:
     if not points:
         return ""
@@ -121,45 +112,31 @@ def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, 
 '''
 
 
-def notebook_page_order(z: zipfile.ZipFile) -> list[str]:
-    try:
-        rel = json.loads(z.read("rel.json"))
-        pages = rel.get("pages", {})
-        if isinstance(pages, dict):
-            return list(pages.keys())
-    except Exception:
-        pass
-    ids = []
-    for name in z.namelist():
-        parts = name.split("/")
-        if len(parts) == 3 and parts[0] == "pages" and parts[2] == "ink.bink":
-            ids.append(parts[1])
-    return ids
-
-
 def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM, debug: bool = False, use_width_hint: bool = False, base_width: float = 0.35) -> dict:
     result = {"file": str(path), "pages": []}
     note_dir = out_dir / path.stem
     note_dir.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(path) as z:
-        doc_meta = json.loads(z.read("meta.json"))
+    with NeboDocument.open(path) as doc:
+        doc_meta = doc.metadata
         page_w, page_h = page_size_mm(doc_meta)
         (note_dir / "meta.json").write_text(json.dumps(doc_meta, indent=2), encoding="utf-8")
 
-        for idx, page_id in enumerate(notebook_page_order(z), start=1):
-            ink_name = f"pages/{page_id}/ink.bink"
-            if ink_name not in z.namelist():
+        for idx, page in enumerate(doc.pages, start=1):
+            if not page.has_ink:
                 continue
-            b = z.read(ink_name)
-            strokes = extract_modern_strokes(b, delta_units_per_mm)
-            svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page_id}", debug=debug, use_width_hint=use_width_hint, base_width=base_width)
-            svg_name = f"page-{idx:03d}-{page_id}.svg"
+            bink = page.parse_ink()
+            strokes = [
+                stroke_to_svg_data(stroke, delta_units_per_mm)
+                for stroke in bink.strokes
+            ]
+            svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page.id}", debug=debug, use_width_hint=use_width_hint, base_width=base_width)
+            svg_name = f"page-{idx:03d}-{page.id}.svg"
             (note_dir / svg_name).write_text(svg, encoding="utf-8")
             page_info = {
                 "page": idx,
-                "page_id": page_id,
-                "ink_bytes": len(b),
+                "page_id": page.id,
+                "ink_bytes": page.ink_size_bytes,
                 "strokes": len(strokes),
                 "svg": svg_name,
                 "delta_units_per_mm": delta_units_per_mm,

@@ -3,18 +3,12 @@
 
 import argparse
 import json
-import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
-from nebo.bink import (
-    AbsoluteFloatStroke,
-    Bink,
-    CompressedInt16DeltaStroke,
-    parse_bink,
-    parse_bink_bytes,
-)
+from nebo import NeboDocument, is_nebo_file
+from nebo.bink import AbsoluteFloatStroke, Bink, CompressedInt16DeltaStroke, parse_bink
 
 DELTA_UNITS_PER_MM = 500.0
 
@@ -212,50 +206,18 @@ def print_text(path: Path | str, bink: Bink, show_strokes: bool, show_footer: bo
             )
 
 
-def notebook_page_order(z: zipfile.ZipFile) -> list[str]:
-    try:
-        rel = json.loads(z.read("rel.json"))
-        pages = rel.get("pages", {})
-        if isinstance(pages, dict):
-            return list(pages.keys())
-    except Exception:
-        pass
-
-    ids: list[str] = []
-    for name in z.namelist():
-        parts = name.split("/")
-        if len(parts) == 3 and parts[0] == "pages" and parts[2] == "ink.bink":
-            ids.append(parts[1])
-    return ids
-
-
 def parse_nebo_pages(path: Path) -> list[tuple[str, int, Bink]]:
     pages: list[tuple[str, int, Bink]] = []
-    with zipfile.ZipFile(path) as z:
-        names = set(z.namelist())
-        for idx, page_id in enumerate(notebook_page_order(z), start=1):
-            ink_name = f"pages/{page_id}/ink.bink"
-            if ink_name not in names:
+    with NeboDocument.open(path) as doc:
+        for idx, page in enumerate(doc.pages, start=1):
+            if not page.has_ink:
                 continue
-            data = z.read(ink_name)
-            display_name = f"{path}!{ink_name}"
+            display_name = f"{doc.path}!{page.ink_path}"
             try:
-                pages.append((display_name, len(data), parse_bink_bytes(data)))
+                pages.append((display_name, page.ink_size_bytes or 0, page.parse_ink()))
             except Exception as exc:
-                raise ValueError(f"failed to parse page {idx} {page_id}: {exc}") from exc
+                raise ValueError(f"failed to parse page {idx} {page.id}: {exc}") from exc
     return pages
-
-
-def is_nebo_file(path: Path) -> bool:
-    if path.suffix.lower() == ".nebo":
-        return True
-    if not zipfile.is_zipfile(path):
-        return False
-    with zipfile.ZipFile(path) as z:
-        return any(
-            name.startswith("pages/") and name.endswith("/ink.bink")
-            for name in z.namelist()
-        )
 
 
 def main() -> int:
