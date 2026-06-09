@@ -260,8 +260,7 @@ class Stroke:
         if marker == 0x80000000:
             return CompressedInt16DeltaStroke.read(stream)
 
-        magic = struct.unpack_from("<I", stream.data, stream.tell() + 12)[0]
-        if marker == 0 and magic == 0x00000C49:
+        if marker == 0:
             return AbsoluteFloatStroke.read(stream)
 
         raise ValueError(
