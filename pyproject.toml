@@ -1,0 +1,14 @@
+[project]
+name = "nebo"
+version = "0.1.0"
+description = "Utilities for reading Kobo/Nebo notebook ink data"
+requires-python = ">=3.10"
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "syrupy>=4",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

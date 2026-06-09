@@ -1,0 +1,128 @@
+# serializer version: 1
+# name: test_bink_info_json[pens]
+  dict({
+    'file': 'tests/fixtures/pens.nebo',
+    'pages': list([
+      dict({
+        'bounds_mm': list([
+          18.715787887573242,
+          33.42294363403321,
+          132.23606701660157,
+          187.82630920410156,
+        ]),
+        'channel_blocks': 1,
+        'channels': 4,
+        'encoding_counts': dict({
+          'CompressedInt16DeltaStroke': 27,
+        }),
+        'file': 'tests/fixtures/pens.nebo!pages/giyrrxrh/ink.bink',
+        'footer_ranges': 1,
+        'footer_records': 21,
+        'layouts': 4,
+        'points': 1764,
+        'pressure_or_force': list([
+          0,
+          163,
+        ]),
+        'size_bytes': 11239,
+        'strokes': 27,
+        'timestamps': list([
+          295567130,
+          360022890,
+        ]),
+        'unknowns': list([
+          '00 05 00 00 00 00',
+          0,
+          110,
+          0,
+        ]),
+      }),
+      dict({
+        'bounds_mm': None,
+        'channel_blocks': 1,
+        'channels': 4,
+        'encoding_counts': dict({
+        }),
+        'file': 'tests/fixtures/pens.nebo!pages/dyosclsg/ink.bink',
+        'footer_ranges': 0,
+        'footer_records': 0,
+        'layouts': 4,
+        'points': 0,
+        'pressure_or_force': None,
+        'size_bytes': 213,
+        'strokes': 0,
+        'timestamps': None,
+        'unknowns': list([
+          '00 05 00 00 00 00',
+          0,
+          0,
+          0,
+        ]),
+      }),
+    ]),
+  })
+# ---
+# name: test_bink_info_json[testpage]
+  dict({
+    'file': 'tests/fixtures/testpage.nebo',
+    'pages': list([
+      dict({
+        'bounds_mm': list([
+          21.61143678283694,
+          22.057542266845722,
+          189.6087646484375,
+          193.17367553710938,
+        ]),
+        'channel_blocks': 1,
+        'channels': 4,
+        'encoding_counts': dict({
+          'AbsoluteFloatStroke': 5,
+          'CompressedInt16DeltaStroke': 91,
+        }),
+        'file': 'tests/fixtures/testpage.nebo!pages/opwblvme/ink.bink',
+        'footer_ranges': 1,
+        'footer_records': 94,
+        'layouts': 4,
+        'points': 8304,
+        'pressure_or_force': list([
+          0,
+          0,
+        ]),
+        'size_bytes': 56976,
+        'strokes': 96,
+        'timestamps': list([
+          580849653,
+          701369199,
+        ]),
+        'unknowns': list([
+          '00 05 00 00 00 00',
+          0,
+          493,
+          0,
+        ]),
+      }),
+      dict({
+        'bounds_mm': None,
+        'channel_blocks': 1,
+        'channels': 4,
+        'encoding_counts': dict({
+        }),
+        'file': 'tests/fixtures/testpage.nebo!pages/jxmpucdj/ink.bink',
+        'footer_ranges': 0,
+        'footer_records': 0,
+        'layouts': 4,
+        'points': 0,
+        'pressure_or_force': None,
+        'size_bytes': 213,
+        'strokes': 0,
+        'timestamps': None,
+        'unknowns': list([
+          '00 05 00 00 00 00',
+          0,
+          0,
+          0,
+        ]),
+      }),
+    ]),
+  })
+# ---
