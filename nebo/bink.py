@@ -25,15 +25,10 @@ class Bink:
         if magic != b"BINK":
             raise ValueError(magic)
 
-        # The last uint32 in the 10-byte preamble is the number of channel /
-        # layout schema blocks. Most files have one block (X/Y/F/T). Some have
-        # an additional reduced block (for example X/Y only) before strokes.
-        unknown_0, channel_block_count = stream.unpack(struct.Struct("<6sI"))
+        (unknown_0,) = stream.unpack(struct.Struct("<6s"))
 
-        channel_blocks = stream.read_many(ChannelBlock, channel_block_count)
-
-        (stroke_count,) = stream.unpack(struct.Struct("<I"))
-        strokes = tuple(Stroke.read(stream) for _ in range(stroke_count))
+        channel_blocks = stream.read_many(ChannelBlock)
+        strokes = stream.read_many(Stroke)
 
         (unknown_2,) = stream.unpack(struct.Struct("<I"))
 
