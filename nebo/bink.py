@@ -254,18 +254,17 @@ class Stroke:
     @classmethod
     def read(cls, stream):
         marker = struct.unpack_from("<I", stream.data, stream.tell())[0]
-        if marker == 0xFFFFFFFF:
-            return PaddingStroke.read(stream)
-
-        if marker == 0x80000000:
-            return CompressedInt16DeltaStroke.read(stream)
-
-        if marker == 0:
-            return AbsoluteFloatStroke.read(stream)
-
-        raise ValueError(
-            f"unknown stroke encoding at {stream.tell()}: marker={marker:#x}"
-        )
+        match marker:
+            case 0xFFFFFFFF:
+                return PaddingStroke.read(stream)
+            case 0x80000000:
+                return CompressedInt16DeltaStroke.read(stream)
+            case 0:
+                return AbsoluteFloatStroke.read(stream)
+            case _:
+                raise ValueError(
+                    f"unknown stroke encoding at {stream.tell()}: marker={marker:#x}"
+                )
 
 
 def parse_bink(path: str | os.PathLike[str]) -> Bink:
