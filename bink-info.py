@@ -95,6 +95,42 @@ def range_text(ranges: Iterable[Any]) -> str:
     return ", ".join(parts) or "-"
 
 
+def channel_to_dict(channel: Any) -> dict[str, Any]:
+    return {
+        "name": channel_name(channel.name),
+        "value_type": channel.value_type,
+        "descriptor": channel.descriptor,
+        "unknown_0": channel.unknown_0,
+        "has_unit": channel.has_unit,
+        "unit": channel.unit,
+        "unknown_1": channel.unknown_1,
+    }
+
+
+def layout_to_dict(layout: Any) -> dict[str, Any]:
+    return {
+        "offset_or_component_offset": layout.offset_or_component_offset,
+        "block_or_sample_offset": layout.block_or_sample_offset,
+        "byte_width_or_stride": layout.byte_width_or_stride,
+        "name_pad_or_flags": layout.name_pad_or_flags,
+        "value_type": layout.value_type,
+        "descriptor": layout.descriptor,
+        "unknown_0": layout.unknown_0,
+    }
+
+
+def channel_block_to_dict(block: Any) -> dict[str, Any]:
+    return {
+        "unknown_0": block.unknown_0,
+        "channels": [channel_to_dict(channel) for channel in block.channels],
+        "layouts": [layout_to_dict(layout) for layout in block.layouts],
+        "unknown_scale_x": block.unknown_scale_x,
+        "unknown_scale_y": block.unknown_scale_y,
+        "unknown_count_or_dim": block.unknown_count_or_dim,
+        "separator_or_flags": block.separator_or_flags,
+    }
+
+
 def build_summary(path: Path | str, bink: Bink, size_bytes: int | None = None) -> dict[str, Any]:
     channel_count = sum(len(block.channels) for block in bink.channel_blocks)
     layout_count = sum(len(block.layouts) for block in bink.channel_blocks)
@@ -112,7 +148,7 @@ def build_summary(path: Path | str, bink: Bink, size_bytes: int | None = None) -
     return {
         "file": str(path),
         "size_bytes": size_bytes if size_bytes is not None else Path(path).stat().st_size,
-        "channel_blocks": len(bink.channel_blocks),
+        "channel_blocks": [channel_block_to_dict(block) for block in bink.channel_blocks],
         "channels": channel_count,
         "layouts": layout_count,
         "strokes": len(bink.strokes),
@@ -144,7 +180,7 @@ def print_text(path: Path | str, bink: Bink, show_strokes: bool, show_footer: bo
 
     print(f"File: {summary['file']}")
     print(f"Size: {summary['size_bytes']} bytes")
-    print(f"Channel blocks: {summary['channel_blocks']}")
+    print(f"Channel blocks: {len(bink.channel_blocks)}")
     print(f"Channels: {summary['channels']}")
     for block_i, block in enumerate(bink.channel_blocks):
         print(
