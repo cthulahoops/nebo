@@ -55,6 +55,8 @@ def stroke_to_svg_data(stroke: Any, delta_units_per_mm: float = DEFAULT_DELTA_UN
     if isinstance(stroke, CompressedInt16DeltaStroke):
         return {
             "points": points_for_stroke(stroke, delta_units_per_mm),
+            # Normalize so 1.0 is neutral pressure (raw byte 128).
+            "pressure": [p / 128.0 for p in stroke.pressure],
             "encoding": "delta-int16",
             "width_hint": stroke.header.hint / 4096.0,
             "pen": pen,
@@ -63,13 +65,15 @@ def stroke_to_svg_data(stroke: Any, delta_units_per_mm: float = DEFAULT_DELTA_UN
     if isinstance(stroke, AbsoluteFloatStroke):
         return {
             "points": points_for_stroke(stroke, delta_units_per_mm),
+            # Float force appears to use 0..1 with 0.5 neutral.
+            "pressure": [f * 2.0 for f in stroke.force],
             "encoding": "absolute-float",
             "width_hint": None,
             "pen": pen,
         }
 
     if isinstance(stroke, PaddingStroke):
-        return {"points": [], "encoding": "padding", "width_hint": None, "pen": pen}
+        return {"points": [], "pressure": [], "encoding": "padding", "width_hint": None, "pen": pen}
 
     raise TypeError(f"unknown stroke type: {type(stroke).__name__}")
 
@@ -95,32 +99,45 @@ def pen_ranges_from_footer(bink: Any) -> dict[int, str]:
     return by_stroke
 
 
-def pen_styles(strokes: list[dict], base_width: float) -> dict[str, dict[str, Any]]:
-    colors = ["#111111", "#d62728", "#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#17becf"]
-    styles: dict[str, dict[str, Any]] = {}
-    for s in strokes:
-        pen = s.get("pen") or "unknown"
-        if pen in styles:
-            continue
-        parts = pen.split("-")
-        kind = parts[0]
-        try:
-            weight = int(parts[1])
-        except (IndexError, ValueError):
-            weight = len(styles) % 5
-        width = base_width * (0.65 + 0.35 * weight)
-        if kind == "brush":
-            width *= 1.35
-        elif kind == "highlighter":
-            width *= 2.5
-        # Nudge by discovery order so even different pen IDs with similar
-        # inferred weights are visibly distinct in this exploratory renderer.
-        width *= 1.0 + (0.07 * len(styles))
-        styles[pen] = {
-            "color": colors[len(styles) % len(colors)],
-            "width": max(width, 0.08),
-        }
-    return styles
+# Pen ids look like "{kind}-{size}-{color}", e.g. "ballpoint-2-0".
+#
+# Size 1..5 maps onto Nebo's named pen widths 0.25/0.35/0.5/0.7/1.0; the
+# stroked width on the device is that value times 0.625/0.35 (the page
+# style.css notes that -myscript-pen-width:0.625 is "Default pen-width named
+# '0.35'"). These match widths measured off a Kobo render of
+# tests/fixtures/pens.nebo to within rendering antialias.
+SIZE_WIDTH_MM = {1: 0.446, 2: 0.625, 3: 0.893, 4: 1.25, 5: 1.786}
+
+# Kind multipliers calibrated against the same Kobo render: highlighter-4
+# measures ~6.6mm (5.3x), and the brush taper fits base 2.8x scaled by
+# per-point pressure (raw 61..163 around a 128 neutral).
+KIND_WIDTH_FACTOR = {"highlighter": 5.3, "brush": 2.8}
+
+# Color index from the pen id. Kobo renders highlighter color 2 as #878787
+# gray; other indices are unknown so far and fall back to black.
+PEN_COLORS = {0: "#000000", 2: "#878787"}
+
+DEBUG_COLORS = ["#111111", "#d62728", "#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#17becf"]
+
+
+def pen_style(pen: str | None) -> dict[str, Any]:
+    parts = (pen or "").split("-")
+    kind = parts[0] if parts else ""
+    try:
+        size = int(parts[1])
+    except (IndexError, ValueError):
+        size = 2
+    try:
+        color_index = int(parts[2])
+    except (IndexError, ValueError):
+        color_index = 0
+    width = SIZE_WIDTH_MM.get(size, SIZE_WIDTH_MM[2]) * KIND_WIDTH_FACTOR.get(kind, 1.0)
+    return {
+        "kind": kind,
+        "color": PEN_COLORS.get(color_index, "#000000"),
+        "width": width,
+        "pressure_width": kind == "brush",
+    }
 
 
 def path_d(points: list[tuple[float, float]]) -> str:
@@ -132,36 +149,61 @@ def path_d(points: list[tuple[float, float]]) -> str:
     return " ".join(parts)
 
 
-def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, debug: bool = False, use_width_hint: bool = False, base_width: float = 0.35) -> str:
+def pressure_paths(points: list[tuple[float, float]], pressure: list[float], width: float, color: str, title: str) -> list[str]:
+    """Render a pressure-width stroke as runs of segments sharing a width.
+
+    Round linecaps make consecutive runs overlap smoothly, approximating the
+    device's continuously tapered brush strokes.
+    """
     paths = []
-    styles = pen_styles(strokes, base_width)
-    for i, s in enumerate(strokes):
-        d = path_d(s["points"])
-        if not d:
+    run: list[tuple[float, float]] = [points[0]]
+    run_width = None
+    for (a, b, pa, pb) in zip(points, points[1:], pressure, pressure[1:]):
+        seg_width = round(width * max((pa + pb) / 2.0, 0.1), 2)
+        if run_width is not None and seg_width != run_width:
+            paths.append(f'  <path d="{html.escape(path_d(run))}" stroke="{color}" stroke-width="{run_width:.2f}"><title>{title}</title></path>')
+            run = [a]
+        run_width = seg_width
+        run.append(b)
+    if len(run) > 1:
+        paths.append(f'  <path d="{html.escape(path_d(run))}" stroke="{color}" stroke-width="{run_width:.2f}"><title>{title}</title></path>')
+    return paths
+
+
+def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, debug: bool = False, width_scale: float = 1.0) -> str:
+    styles = {s.get("pen"): pen_style(s.get("pen")) for s in strokes}
+    # Paint highlighter strokes first so ink sits on top, as on the device.
+    order = sorted(range(len(strokes)),
+                   key=lambda i: (styles[strokes[i].get("pen")]["kind"] != "highlighter", i))
+    paths = []
+    for i in order:
+        s = strokes[i]
+        pts = s["points"]
+        if not pts:
             continue
         pen = s.get("pen") or "unknown"
-        style = styles[pen]
-        width = style["width"]
-        if use_width_hint and s.get("width_hint"):
-            width *= float(s["width_hint"])
-        color = style["color"]
-        width_attr = f' stroke-width="{width:.3f}"'
+        style = styles[s.get("pen")]
+        width = style["width"] * width_scale
+        color = DEBUG_COLORS[i % len(DEBUG_COLORS)] if debug else style["color"]
         pen_title = html.escape(f'stroke {i} {s.get("encoding")} pen {pen}')
+        pressure = s.get("pressure") or []
+        if style["pressure_width"] and len(pts) > 1 and len(pressure) == len(pts) and any(p > 0 for p in pressure):
+            paths.extend(pressure_paths(pts, pressure, width, color, pen_title))
+        else:
+            d = path_d(pts)
+            paths.append(f'  <path d="{html.escape(d)}" stroke="{color}" stroke-width="{width:.3f}"><title>{pen_title}</title></path>')
         if debug:
-            pts = s["points"]
-            paths.append(f'  <path d="{html.escape(d)}" stroke="{color}"{width_attr}><title>{pen_title}</title></path>')
             paths.append(f'  <circle cx="{pts[0][0]:.3f}" cy="{pts[0][1]:.3f}" r="0.55" fill="#00aa00" stroke="none"><title>{pen_title} start</title></circle>')
             paths.append(f'  <circle cx="{pts[-1][0]:.3f}" cy="{pts[-1][1]:.3f}" r="0.55" fill="#cc0000" stroke="none"><title>stroke {i} end</title></circle>')
             paths.append(f'  <text x="{pts[0][0] + 1:.3f}" y="{pts[0][1] - 1:.3f}" font-size="2.5" fill="{color}" stroke="none">{i}</text>')
-        else:
-            paths.append(f'  <path d="{html.escape(d)}" stroke="{color}"{width_attr}><title>{pen_title}</title></path>')
 
     legend = []
-    legend_y = 5.0
-    for pen, style in styles.items():
-        legend.append(f'  <path d="M 3 {legend_y:.3f} L 13 {legend_y:.3f}" stroke="{style["color"]}" stroke-width="{style["width"]:.3f}" fill="none" stroke-linecap="round"/>')
-        legend.append(f'  <text x="15" y="{legend_y + 0.9:.3f}" font-size="3" fill="{style["color"]}" stroke="none">{html.escape(pen)}</text>')
-        legend_y += 4.0
+    if debug:
+        legend_y = 5.0
+        for pen, style in styles.items():
+            legend.append(f'  <path d="M 3 {legend_y:.3f} L 13 {legend_y:.3f}" stroke="{style["color"]}" stroke-width="{style["width"]:.3f}" fill="none" stroke-linecap="round"/>')
+            legend.append(f'  <text x="15" y="{legend_y + 0.9:.3f}" font-size="3" fill="#444444" stroke="none">{html.escape(pen or "unknown")}</text>')
+            legend_y += 4.0
 
     return f'''<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="{page_w:.3f}mm" height="{page_h:.3f}mm" viewBox="0 0 {page_w:.3f} {page_h:.3f}">
@@ -177,7 +219,7 @@ def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, 
 '''
 
 
-def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM, debug: bool = False, use_width_hint: bool = False, base_width: float = 0.35) -> dict:
+def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM, debug: bool = False, width_scale: float = 1.0) -> dict:
     result = {"file": str(path), "pages": []}
     note_dir = out_dir / path.stem
     note_dir.mkdir(parents=True, exist_ok=True)
@@ -196,7 +238,7 @@ def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_
                 stroke_to_svg_data(stroke, delta_units_per_mm, pen_by_stroke.get(stroke_idx))
                 for stroke_idx, stroke in enumerate(bink.strokes)
             ]
-            svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page.id}", debug=debug, use_width_hint=use_width_hint, base_width=base_width)
+            svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page.id}", debug=debug, width_scale=width_scale)
             svg_name = f"page-{idx:03d}-{page.id}.svg"
             (note_dir / svg_name).write_text(svg, encoding="utf-8")
             page_info = {
@@ -210,8 +252,7 @@ def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_
                               for enc in sorted({s.get("encoding", "unknown") for s in strokes})},
                 "pens": {pen: sum(1 for s in strokes if (s.get("pen") or "unknown") == pen)
                          for pen in sorted({s.get("pen") or "unknown" for s in strokes})},
-                "use_width_hint": use_width_hint,
-                "base_width": base_width,
+                "width_scale": width_scale,
             }
             result["pages"].append(page_info)
 
@@ -226,9 +267,8 @@ def main() -> int:
     ap.add_argument("--delta-units-per-mm", type=float, default=DEFAULT_DELTA_UNITS_PER_MM,
                     help="BINK delta units per mm; current Kobo files appear to use 500")
     ap.add_argument("--debug", action="store_true", help="color strokes and mark start/end points")
-    ap.add_argument("--use-width-hint", action="store_true",
-                    help="scale path stroke-width by the inferred off+8 Q12 width/pressure hint")
-    ap.add_argument("--base-width", type=float, default=0.35, help="base SVG stroke width in mm")
+    ap.add_argument("--width-scale", type=float, default=1.0,
+                    help="multiply all calibrated pen widths by this factor")
     args = ap.parse_args()
 
     inputs = []
@@ -244,7 +284,7 @@ def main() -> int:
     summary = []
     for p in inputs:
         try:
-            r = extract_nebo(p, out_dir, args.delta_units_per_mm, args.debug, args.use_width_hint, args.base_width)
+            r = extract_nebo(p, out_dir, args.delta_units_per_mm, args.debug, args.width_scale)
             summary.append(r)
             pages = len(r["pages"])
             strokes = sum(pg["strokes"] for pg in r["pages"])
