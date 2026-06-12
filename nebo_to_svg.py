@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -219,7 +221,29 @@ def svg_for_page(strokes: list[dict], page_w: float, page_h: float, title: str, 
 '''
 
 
-def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM, debug: bool = False, width_scale: float = 1.0) -> dict:
+def find_rasterizer() -> str | None:
+    for tool in ("rsvg-convert", "inkscape", "convert"):
+        if shutil.which(tool):
+            return tool
+    return None
+
+
+def render_png(svg_path: Path, dpi: int = 150) -> Path:
+    tool = find_rasterizer()
+    if tool is None:
+        raise RuntimeError("no SVG rasterizer found (tried rsvg-convert, inkscape, convert)")
+    png_path = svg_path.with_suffix(".png")
+    if tool == "rsvg-convert":
+        cmd = ["rsvg-convert", "-d", str(dpi), "-p", str(dpi), "-o", str(png_path), str(svg_path)]
+    elif tool == "inkscape":
+        cmd = ["inkscape", str(svg_path), f"--export-dpi={dpi}", f"--export-filename={png_path}"]
+    else:
+        cmd = ["convert", "-density", str(dpi), str(svg_path), str(png_path)]
+    subprocess.run(cmd, check=True)
+    return png_path
+
+
+def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_DELTA_UNITS_PER_MM, debug: bool = False, width_scale: float = 1.0, pages: list[int] | None = None, png: bool = False, png_dpi: int = 150) -> dict:
     result = {"file": str(path), "pages": []}
     note_dir = out_dir / path.stem
     note_dir.mkdir(parents=True, exist_ok=True)
@@ -230,6 +254,8 @@ def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_
         (note_dir / "meta.json").write_text(json.dumps(doc_meta, indent=2), encoding="utf-8")
 
         for idx, page in enumerate(doc.pages, start=1):
+            if pages and idx not in pages:
+                continue
             if not page.has_ink:
                 continue
             bink = page.parse_ink()
@@ -241,6 +267,8 @@ def extract_nebo(path: Path, out_dir: Path, delta_units_per_mm: float = DEFAULT_
             svg = svg_for_page(strokes, page_w, page_h, f"{path.name} page {idx} {page.id}", debug=debug, width_scale=width_scale)
             svg_name = f"page-{idx:03d}-{page.id}.svg"
             (note_dir / svg_name).write_text(svg, encoding="utf-8")
+            if png:
+                render_png(note_dir / svg_name, png_dpi)
             page_info = {
                 "page": idx,
                 "page_id": page.id,
@@ -269,6 +297,10 @@ def main() -> int:
     ap.add_argument("--debug", action="store_true", help="color strokes and mark start/end points")
     ap.add_argument("--width-scale", type=float, default=1.0,
                     help="multiply all calibrated pen widths by this factor")
+    ap.add_argument("--page", type=int, action="append", dest="pages",
+                    help="only extract this 1-based page number (repeatable; default all)")
+    ap.add_argument("--png", action="store_true", help="also render each SVG to a PNG next to it")
+    ap.add_argument("--png-dpi", type=int, default=150, help="DPI for --png rendering")
     args = ap.parse_args()
 
     inputs = []
@@ -284,7 +316,8 @@ def main() -> int:
     summary = []
     for p in inputs:
         try:
-            r = extract_nebo(p, out_dir, args.delta_units_per_mm, args.debug, args.width_scale)
+            r = extract_nebo(p, out_dir, args.delta_units_per_mm, args.debug, args.width_scale,
+                             pages=args.pages, png=args.png, png_dpi=args.png_dpi)
             summary.append(r)
             pages = len(r["pages"])
             strokes = sum(pg["strokes"] for pg in r["pages"])
