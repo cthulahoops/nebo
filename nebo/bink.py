@@ -182,21 +182,19 @@ class CompressedInt16DeltaHeader(BinaryStruct):
 
 @dataclass(frozen=True, slots=True)
 class AbsoluteFloatHeader(BinaryStruct):
-    STRUCT = struct.Struct("<IIIIHH")
+    STRUCT = struct.Struct("<IIIII")
 
     marker: int
     timestamp: int
     unknown_0: int
     magic: int
     point_count: int
-    unknown_1: int
 
 
 @dataclass(frozen=True, slots=True)
 class CompressedInt16DeltaStroke:
     header: CompressedInt16DeltaHeader
     point_count: int
-    unknown_1: int
     dx: tuple[int, ...]
     dy: tuple[int, ...]
     pressure: tuple[int, ...]
@@ -207,13 +205,13 @@ class CompressedInt16DeltaStroke:
         assert header.marker == 0x80000000, hex(header.marker)
         assert header.magic == 0x00000C49, hex(header.magic)
 
-        (point_count, unknown_1) = stream.unpack(struct.Struct("<HH"))
+        (point_count,) = stream.unpack(struct.Struct("<I"))
 
         dx = stream.unpack(struct.Struct(f"<{point_count}h"))
         dy = stream.unpack(struct.Struct(f"<{point_count}h"))
         pressure = tuple(stream.read(point_count))
 
-        return cls(header, point_count, unknown_1, dx, dy, pressure)
+        return cls(header, point_count, dx, dy, pressure)
 
 
 @dataclass(frozen=True, slots=True)
